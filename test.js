@@ -13,6 +13,17 @@ const fake = {
   power: async (id, s) => { calls.push(['power', id, s]); if (s === 'kill' || s === 'stop') status = 'offline'; if (s === 'start') status = 'running'; return { signal: s, state: 'applied' }; },
   command: async (id, c) => { calls.push(['cmd', id, c]); return { accepted: true }; },
   log: async () => ({ lines: ['hello'] }),
+  norm: (p) => '/' + String(p || '/').replace(/^\/+/, ''),
+  files: async (id, d) => [{ name: 'index.js', path: d + 'index.js', is_directory: false, size: 10 }],
+  readFile: async (id, p) => ({ content: 'console.log(1)', path: p }),
+  writeFile: async (id, p, c) => { calls.push(['write', p, c]); return {}; },
+  deleteFiles: async (id, ps) => { calls.push(['del', ps]); return {}; },
+  mkdir: async () => ({}),
+  pull: async (id, url, d, n) => { calls.push(['pull', url, d, n]); return {}; },
+  pullStatus: async () => [],
+  decompress: async (id, p, d) => { calls.push(['unzip', p, d]); return {}; },
+  startup: async () => ({ startup_command: 'node index.js', docker_image: 'x', variables: [{ env_variable: 'MAIN_FILE', name: 'Main file', server_value: 'index.js', user_editable: true }] }),
+  setVariable: async (id, e, v) => { calls.push(['var', e, v]); return {}; },
 };
 
 (async () => {
@@ -47,6 +58,20 @@ const fake = {
   // unlock
   await j('POST', `/api/admin/servers/${sid}/lock`, { locked: false }, A);
   assert.equal((await j('POST', `/api/servers/${sid}/power`, { signal: 'start' }, B)).r.status, 200);
+  // deploy tools
+  assert.equal((await j('GET', `/api/servers/${sid}/files?dir=/`, null, B)).body.length, 1);
+  assert.equal((await j('PUT', `/api/servers/${sid}/file`, { path: 'app.js', content: 'x' }, B)).r.status, 200);
+  assert.equal((await j('POST', `/api/servers/${sid}/deploy/github`, { repo: 'xofcntando/falix-host-panel', branch: 'main' }, B)).r.status, 200);
+  assert.ok(calls.some((c) => c[0] === 'pull' && c[1] === 'https://codeload.github.com/xofcntando/falix-host-panel/zip/refs/heads/main'));
+  assert.ok(calls.some((c) => c[0] === 'unzip'));
+  assert.equal((await j('POST', `/api/servers/${sid}/deploy/github`, { repo: 'not a repo!!' }, B)).r.status, 400);
+  assert.equal((await j('GET', `/api/servers/${sid}/startup`, null, B)).body.variables[0].env, 'MAIN_FILE');
+  assert.equal((await j('PUT', `/api/servers/${sid}/startup/MAIN_FILE`, { value: 'bot.js' }, B)).r.status, 200);
+  assert.equal((await j('PUT', `/api/servers/${sid}/file`, { path: '../etc', content: 'x' }, B)).r.status, 400);
+  await j('POST', `/api/admin/servers/${sid}/lock`, { locked: true }, A);
+  assert.equal((await j('PUT', `/api/servers/${sid}/file`, { path: 'a.js', content: 'x' }, B)).r.status, 423);
+  assert.equal((await j('POST', `/api/servers/${sid}/deploy/github`, { repo: 'a/b' }, B)).r.status, 423);
+  await j('POST', `/api/admin/servers/${sid}/lock`, { locked: false }, A);
   // tampered cookie
   assert.equal((await j('GET', '/api/me', null, B.slice(0, -2) + 'xx')).r.status, 401);
   // user cannot see other servers

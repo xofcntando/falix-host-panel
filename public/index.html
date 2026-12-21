@@ -23,7 +23,7 @@ pre{background:#080c19;border:1px solid var(--line);border-radius:8px;padding:10
 <script>
 const $=(s)=>document.querySelector(s);const app=$('#app');
 const esc=(s)=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-let me=null,tab='servers',servers=[],users=[],open=null,logs={},timer=null;
+let me=null,tab='servers',servers=[],users=[],open=null,logs={},timer=null,sub='console',dir='/',files=[],editing=null,startup=null,msg='';
 async function api(m,p,b){const r=await fetch('/api'+p,{method:m,headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});
  const j=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(j.error||'Error');e.actionUrl=j.actionUrl;e.status=r.status;throw e}return j}
 async function boot(){try{me=await api('GET','/me');await load();render();poll()}catch{login()}}
@@ -33,7 +33,7 @@ function login(){clearInterval(timer);app.innerHTML=`<div class="card" style="ma
  const go=async()=>{try{await api('POST','/login',{username:$('#u').value,password:$('#p').value});boot()}catch(e){$('#e').textContent=e.message}};
  $('#go').onclick=go;$('#p').onkeydown=e=>e.key==='Enter'&&go()}
 async function load(){servers=await api('GET','/servers');if(me.role==='admin')users=await api('GET','/admin/users')}
-function poll(){clearInterval(timer);timer=setInterval(async()=>{if(document.hidden||document.activeElement?.tagName==='INPUT')return;try{await load();render()}catch{}},8000)}
+function poll(){clearInterval(timer);timer=setInterval(async()=>{if(document.hidden||['INPUT','TEXTAREA'].includes(document.activeElement?.tagName)||editing!==null)return;try{await load();render()}catch{}},8000)}
 function pill(s){return s.locked?'<span class="pill lock">LOCKED</span>':`<span class="pill ${esc(s.status)}">${esc(s.status)}</span>`}
 function render(){
  const adm=me.role==='admin';
@@ -45,7 +45,7 @@ function render(){
    h+=`<div class="card"><div class="row"><div class="grow"><b>${esc(s.name)}</b><div class="mut">ID ${s.falixId}${s.lockReason?' - '+esc(s.lockReason):''}</div></div>${pill(s)}</div>
    <div class="row" style="margin-top:10px"><button class="o" ${s.locked?'disabled':''} onclick="pw('${s.id}','start')">Start</button><button onclick="pw('${s.id}','restart')" ${s.locked?'disabled':''}>Restart</button><button class="g" onclick="pw('${s.id}','stop')">Stop</button><button class="r" onclick="pw('${s.id}','kill')">Kill</button><button class="g" onclick="toggle('${s.id}')">${o?'Hide':'Console'}</button></div>
    <div class="err" id="err-${s.id}"></div>`;
-   if(o)h+=`<pre id="log-${s.id}">${esc(logs[s.id]||'Loading...')}</pre><div class="row"><input class="grow" id="cmd-${s.id}" placeholder="Command (e.g. say hello)" onkeydown="if(event.key==='Enter')cmd('${s.id}')"><button onclick="cmd('${s.id}')">Send</button></div>`;
+   if(o)h+=panel(s);
    if(adm)h+=`<hr style="border:0;border-top:1px solid var(--line);margin:12px 0"><div class="row"><input class="grow" id="why-${s.id}" placeholder="Lock reason (optional)" value="${esc(s.lockReason)}"><button class="${s.locked?'o':'r'}" onclick="lock('${s.id}',${!s.locked})">${s.locked?'Unlock':'Lock server'}</button><button class="g" onclick="delSrv('${s.id}')">Remove</button></div>`;
    h+='</div>'}
   if(adm)h+=`<div class="card"><h2>Add a server</h2><input id="fid" placeholder="Falix server ID (number from the console URL)" inputmode="numeric"><input id="fname" placeholder="Display name (optional)"><div class="err" id="adderr"></div><button onclick="addSrv()">Add server</button></div>`;
@@ -62,7 +62,7 @@ function render(){
 async function logout(){await api('POST','/logout');me=null;login()}
 const showErr=(id,e)=>{const el=$('#err-'+id);if(el)el.innerHTML=esc(e.message)+(e.actionUrl?` - <a target="_blank" rel="noopener" href="${esc(e.actionUrl)}">open to verify</a>`:'')};
 async function pw(id,signal){if(signal==='kill'&&!confirm('Force kill the server?'))return;try{await api('POST',`/servers/${id}/power`,{signal});await load();render()}catch(e){showErr(id,e)}}
-async function toggle(id){open=open===id?null:id;render();if(open)fetchLog(id)}
+async function toggle(id){open=open===id?null:id;sub='console';dir='/';editing=null;msg='';render();if(open)fetchLog(id)}
 async function fetchLog(id){try{const r=await api('GET',`/servers/${id}/log`);logs[id]=(r.lines||[]).join('\n')||'(no output)'}catch(e){logs[id]=e.message}render()}
 async function cmd(id){const el=$('#cmd-'+id);if(!el.value.trim())return;try{await api('POST',`/servers/${id}/command`,{command:el.value});el.value='';setTimeout(()=>fetchLog(id),1200)}catch(e){showErr(id,e)}}
 async function lock(id,v){try{await api('POST',`/admin/servers/${id}/lock`,{locked:v,reason:$('#why-'+id).value});await load();render()}catch(e){showErr(id,e)}}
@@ -72,5 +72,33 @@ async function addUser(){try{await api('POST','/admin/users',{username:$('#nu').
 async function assign(uid){await api('PATCH','/admin/users/'+uid,{servers:[...document.querySelectorAll('.as-'+uid+':checked')].map(x=>x.value)});await load()}
 async function resetPw(uid){const p=prompt('New password (min 8 characters)');if(p){try{await api('PATCH','/admin/users/'+uid,{password:p});alert('Password changed')}catch(e){alert(e.message)}}}
 async function delUser(uid){if(confirm('Delete this user?')){await api('DELETE','/admin/users/'+uid);await load();render()}}
+
+function panel(s){const id=s.id;
+ let h=`<div class="tabs" style="margin-top:12px">${['console','files','deploy','startup'].map(t=>`<button class="${sub===t?'on':''}" onclick="setSub('${t}')">${t[0].toUpperCase()+t.slice(1)}</button>`).join('')}</div>`;
+ if(msg)h+=`<div class="mut" style="margin-bottom:8px">${esc(msg)}</div>`;
+ if(sub==='console')h+=`<pre id="log-${id}">${esc(logs[id]||'Loading...')}</pre><div class="row"><input class="grow" id="cmd-${id}" placeholder="Command (e.g. say hello)" onkeydown="if(event.key==='Enter')cmd('${id}')"><button onclick="cmd('${id}')">Send</button></div>`;
+ if(sub==='files'){
+  if(editing!==null)return h+`<div class="mut">${esc(editing.path)}</div><textarea id="ed" style="width:100%;height:300px;background:#080c19;color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:10px;font:12px monospace">${esc(editing.content)}</textarea><div class="row" style="margin-top:8px"><button class="o" onclick="saveFile('${id}')">Save</button><button class="g" onclick="editing=null;render()">Close</button></div>`;
+  const up=dir==='/'?null:dir.replace(/\/[^/]+\/?$/,'')||'/';
+  h+=`<div class="mut">Folder: ${esc(dir)}</div><div class="row" style="margin:6px 0">${up!==null?`<button class="g" onclick="cd('${id}','${esc(up)}')">.. Up</button>`:''}<button class="g" onclick="mkdir('${id}')">New folder</button><button class="g" onclick="newFile('${id}')">New file</button><label class="g" style="padding:9px 13px;border-radius:8px;background:#26324f;cursor:pointer">Upload<input type="file" style="display:none" onchange="upload('${id}',this.files[0])"></label></div>`;
+  h+=files.map(f=>`<div class="row" style="padding:6px 0;border-top:1px solid var(--line)"><span class="grow">${f.is_directory?'[dir] ':''}<a href="#" onclick="event.preventDefault();${f.is_directory?`cd('${id}','${esc(f.path)}')`:`edit('${id}','${esc(f.path)}')`}">${esc(f.name)}</a></span><span class="mut">${f.is_directory?'':Math.ceil(f.size/1024)+' KB'}</span><button class="r" style="padding:4px 9px" onclick="del('${id}','${esc(f.path)}')">x</button></div>`).join('')||'<div class="mut">Empty folder</div>'}
+ if(sub==='deploy')h+=`<div class="card" style="background:#0e1427"><h2>Deploy from GitHub</h2><input id="gh" placeholder="owner/repo (public)"><input id="ghb" placeholder="branch" value="main"><button onclick="deployGh('${id}')">Deploy repo</button></div>
+  <div class="card" style="background:#0e1427"><h2>Deploy from a URL</h2><input id="du" placeholder="https://.../app.zip"><label class="row"><input style="width:auto" type="checkbox" id="dx" checked> Extract (zip)</label><button onclick="deployUrl('${id}')">Download to server</button></div>
+  <div class="mut">Or use Files, then Upload, to put your own files on the server. After deploying, open Startup to set the file to run, then press Restart.</div>`;
+ if(sub==='startup'){
+  if(!startup)return h+'<div class="mut">Loading...</div>';
+  h+=`<div class="mut">Command: <code>${esc(startup.command)}</code></div>`+startup.variables.map(v=>`<div style="margin-top:8px"><b>${esc(v.name||v.env)}</b> <span class="mut">${esc(v.env)}</span><div class="mut">${esc(v.description||'')}</div>${v.editable?`<div class="row"><input class="grow" id="sv-${esc(v.env)}" value="${esc(v.value)}"><button onclick="saveVar('${id}','${esc(v.env)}')">Save</button></div>`:`<div class="mut">${esc(v.value)} (locked)</div>`}</div>`).join('')}
+ return h}
+async function setSub(t){sub=t;msg='';editing=null;render();if(!open)return;if(t==='console')fetchLog(open);if(t==='files')cd(open,dir);if(t==='startup'){startup=null;try{startup=await api('GET',`/servers/${open}/startup`)}catch(e){msg=e.message;startup={command:'',variables:[]}}render()}}
+async function cd(id,d){dir=d;try{const r=await api('GET',`/servers/${id}/files?dir=${encodeURIComponent(d)}`);files=(Array.isArray(r)?r:r.data||r.files||[]).sort((a,b)=>b.is_directory-a.is_directory||a.name.localeCompare(b.name));msg=''}catch(e){files=[];msg=e.message}render()}
+async function edit(id,p){try{const r=await api('GET',`/servers/${id}/file?path=${encodeURIComponent(p)}`);editing={path:p,content:r.content??''};render()}catch(e){msg=e.message;render()}}
+async function saveFile(id){try{await api('PUT',`/servers/${id}/file`,{path:editing.path,content:$('#ed').value});msg='Saved '+editing.path;editing=null;await cd(id,dir)}catch(e){msg=e.message;render()}}
+async function newFile(id){const n=prompt('File name');if(!n)return;editing={path:(dir==='/'?'':dir)+'/'+n,content:''};render()}
+async function mkdir(id){const n=prompt('Folder name');if(!n)return;try{await api('POST',`/servers/${id}/files/folder`,{path:dir,name:n});cd(id,dir)}catch(e){msg=e.message;render()}}
+async function del(id,p){if(!confirm('Delete '+p+'?'))return;try{await api('POST',`/servers/${id}/files/delete`,{paths:[p]});cd(id,dir)}catch(e){msg=e.message;render()}}
+async function upload(id,f){if(!f)return;msg='Uploading '+f.name+'...';render();try{const r=await fetch(`/api/servers/${id}/upload?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(f.name)}`,{method:'POST',body:f});const j=await r.json();if(!r.ok)throw new Error(j.error);msg='Uploaded '+f.name;cd(id,dir)}catch(e){msg=e.message;render()}}
+async function deployGh(id){msg='Deploying... this can take a minute';render();try{const r=await api('POST',`/servers/${id}/deploy/github`,{repo:$('#gh').value,branch:$('#ghb').value});msg=r.note}catch(e){msg=e.message}render()}
+async function deployUrl(id){msg='Downloading...';render();try{await api('POST',`/servers/${id}/deploy/url`,{url:$('#du').value,extract:$('#dx').checked,dir:'/'});msg='Done. Check Files.'}catch(e){msg=e.message}render()}
+async function saveVar(id,env){try{await api('PUT',`/servers/${id}/startup/${env}`,{value:$('#sv-'+env).value});msg='Saved '+env}catch(e){msg=e.message}render()}
 boot();
 </script></body></html>

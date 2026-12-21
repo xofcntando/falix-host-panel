@@ -122,6 +122,82 @@ function makeApp(store, api = falix) {
     try { res.json(await api.log(req.server.falixId)); } catch (e) { fail(res, e); }
   });
 
+
+  // ---------- deploy tools: files, upload, GitHub / URL deploy, startup ----------
+  const writable = (req, res, next) => (req.server.locked ? res.status(423).json({ error: 'This server is locked by the admin.' }) : next());
+  const safePath = (p) => { const n = api.norm ? api.norm(p) : '/' + String(p || '/'); return n.includes('..') ? null : n; };
+  app.get('/api/servers/:id/files', auth, getServer, async (req, res) => {
+    try { const r = await api.files(req.server.falixId, safePath(req.query.dir) || '/'); res.json(r); } catch (e) { fail(res, e); }
+  });
+  app.get('/api/servers/:id/file', auth, getServer, async (req, res) => {
+    const p = safePath(req.query.path); if (!p) return res.status(400).json({ error: 'Bad path' });
+    try { res.json(await api.readFile(req.server.falixId, p)); } catch (e) { fail(res, e); }
+  });
+  app.put('/api/servers/:id/file', auth, getServer, writable, async (req, res) => {
+    const p = safePath((req.body || {}).path); if (!p) return res.status(400).json({ error: 'Bad path' });
+    try { res.json(await api.writeFile(req.server.falixId, p, String((req.body || {}).content ?? ''))); } catch (e) { fail(res, e); }
+  });
+  app.post('/api/servers/:id/files/delete', auth, getServer, writable, async (req, res) => {
+    const paths = ((req.body || {}).paths || []).map(safePath).filter((p) => p && p !== '/');
+    if (!paths.length) return res.status(400).json({ error: 'Nothing to delete' });
+    try { res.json(await api.deleteFiles(req.server.falixId, paths)); } catch (e) { fail(res, e); }
+  });
+  app.post('/api/servers/:id/files/folder', auth, getServer, writable, async (req, res) => {
+    const name = String((req.body || {}).name || '').trim();
+    if (!name || /[\\/]/.test(name)) return res.status(400).json({ error: 'Invalid folder name' });
+    try { res.json(await api.mkdir(req.server.falixId, safePath((req.body || {}).path) || '/', name)); } catch (e) { fail(res, e); }
+  });
+  // Upload: browser sends the raw file to us, we forward it to the node via Falix's signed upload URL.
+  app.post('/api/servers/:id/upload', auth, getServer, writable, express.raw({ type: '*/*', limit: '60mb' }), async (req, res) => {
+    const dir = safePath(req.query.dir) || '/'; const name = String(req.query.name || '').replace(/[\\/]/g, '');
+    if (!name || !req.body || !req.body.length) return res.status(400).json({ error: 'No file received' });
+    try {
+      const up = await api.uploadUrl(req.server.falixId);
+      const form = new FormData();
+      form.append('files', new Blob([req.body]), name);
+      const url = up.url + (up.url.includes('?') ? '&' : '?') + 'directory=' + encodeURIComponent(dir);
+      const r = await fetch(url, { method: 'POST', body: form, signal: AbortSignal.timeout(120000) });
+      if (!r.ok) return res.status(502).json({ error: 'Node rejected upload (' + r.status + ')' });
+      res.json({ ok: true, name, dir });
+    } catch (e) { fail(res, e); }
+  });
+  async function pullAndExtract(s, url, dir, fileName, extract) {
+    await api.pull(s.falixId, url, dir, fileName);
+    if (extract) {
+      for (let i = 0; i < 20; i++) { // wait for the download to finish
+        const st = await api.pullStatus(s.falixId).catch(() => null);
+        if (!st || !(Array.isArray(st) ? st.length : (st.downloads || st.items || []).length)) break;
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      return api.decompress(s.falixId, dir.replace(/\/$/, '') + '/' + fileName, dir);
+    }
+  }
+  // Deploy any public GitHub repo (downloads the branch zip and extracts it into the server).
+  app.post('/api/servers/:id/deploy/github', auth, getServer, writable, async (req, res) => {
+    const m = /^(?:https?:\/\/github\.com\/)?([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/.exec(String((req.body || {}).repo || '').trim());
+    if (!m) return res.status(400).json({ error: 'Enter a public GitHub repo like owner/name' });
+    const branch = String((req.body || {}).branch || 'main').replace(/[^\w./-]/g, '');
+    const url = `https://codeload.github.com/${m[1]}/${m[2]}/zip/refs/heads/${branch}`;
+    try { await pullAndExtract(req.server, url, '/', 'deploy.zip', true); res.json({ ok: true, note: `Deployed ${m[1]}/${m[2]}@${branch}. Files are in a folder named ${m[2]}-${branch}. Set the startup file below, then restart.` }); }
+    catch (e) { fail(res, e); }
+  });
+  app.post('/api/servers/:id/deploy/url', auth, getServer, writable, async (req, res) => {
+    const url = String((req.body || {}).url || '').trim();
+    if (!/^https?:\/\//i.test(url)) return res.status(400).json({ error: 'Enter a full http(s) URL' });
+    const extract = !!(req.body || {}).extract; const name = extract ? 'deploy-url.zip' : undefined;
+    try { await pullAndExtract(req.server, url, safePath((req.body || {}).dir) || '/', name, extract); res.json({ ok: true }); } catch (e) { fail(res, e); }
+  });
+  app.get('/api/servers/:id/startup', auth, getServer, async (req, res) => {
+    try {
+      const r = await api.startup(req.server.falixId);
+      res.json({ command: r.startup_command, image: r.docker_image, variables: (r.variables || []).map((v) => ({ env: v.env_variable, name: v.name, description: v.description, value: v.server_value ?? v.value ?? v.default_value, editable: v.user_editable !== false })) });
+    } catch (e) { fail(res, e); }
+  });
+  app.put('/api/servers/:id/startup/:env', auth, getServer, writable, async (req, res) => {
+    if (!/^[A-Z0-9_]{1,64}$/.test(req.params.env)) return res.status(400).json({ error: 'Bad variable' });
+    try { res.json(await api.setVariable(req.server.falixId, req.params.env, (req.body || {}).value ?? '')); } catch (e) { fail(res, e); }
+  });
+
   // ---------- admin ----------
   app.post('/api/admin/servers', auth, adminOnly, async (req, res) => {
     const falixId = parseInt(String((req.body || {}).falixId || '').replace(/\D/g, ''), 10);
